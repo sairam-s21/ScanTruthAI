@@ -350,6 +350,162 @@ export async function extractIngredientsIntelligently(rawOcrText: string): Promi
   return local.ingredients;
 }
 
+// ── Label reading chain ───────────────────────────────────────────────────
+// 1. Gemini Flash reads the photo directly (one cloud call).
+// 2. If Flash is offline, slow, over quota or blocked: Tesseract reads the text on this
+//    device, then Gemini Nano (when this browser has it) or the rule-based parser picks out
+//    the ingredients section. Nothing leaves the device on step 2.
+
+export type LabelReader = "flash" | "nano" | "parser";
+
+export interface LabelReadResult {
+  ingredients: string[];
+  readBy: LabelReader;
+}
+
+const FLASH_LABEL_TIMEOUT_MS = 8000;
+const LABEL_MAX_EDGE_PX = 1600;
+
+/** Shrinks a photo to at most 1600px on its long edge and returns base64 JPEG (no prefix). */
+async function labelImageToJpegBase64(source: File | Blob | string): Promise<string> {
+  const url = typeof source === "string" ? source : URL.createObjectURL(source);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, LABEL_MAX_EDGE_PX / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas unavailable.");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+  } finally {
+    if (typeof source !== "string") URL.revokeObjectURL(url);
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Gemini Flash took too long to answer.")), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
+function labelImagePrompt(): string {
+  return `${ingredientExtractionPrompt("(see the attached photo)")
+    .replace(
+      "The text below was produced by OCR from a phone photo of the pack. Expect OCR damage",
+      "The attached image is a phone photo of the pack. Read only text that is actually visible in the photo. Expect blur, glare, curved packaging",
+    )}
+
+Read the ingredients section from the attached photo, not from the placeholder above. If a word cannot be read with confidence, leave it out rather than guessing.`;
+}
+
+function cleanIngredientList(list: unknown[]): string[] {
+  // Rejoin items split inside brackets ("Dried cranberries (sugar" + "Cranberries)"), then
+  // replace a group by its bracketed parts, as the prompt asks.
+  const merged: string[] = [];
+  let open = "";
+  for (const item of list.filter((i): i is string => typeof i === "string")) {
+    open = open ? `${open}, ${item}` : item;
+    const depth = (open.match(/\(/g) || []).length - (open.match(/\)/g) || []).length;
+    if (depth <= 0) {
+      merged.push(open);
+      open = "";
+    }
+  }
+  if (open) merged.push(open);
+  const expanded = merged.flatMap((i) => {
+    const m = i.match(/^[^(]+\((.+)\)\s*$/);
+    if (!m || !m[1].includes(",")) return [i];
+    return m[1].split(",").map((p) => {
+      const t = p.trim();
+      return t.charAt(0).toUpperCase() + t.slice(1).toLowerCase();
+    });
+  });
+  const seen = new Set<string>();
+  return expanded
+    .map((i) => i.replace(/\s+/g, " ").trim())
+    .filter((i) => i.length >= 2 && i.length <= 80 && /\p{L}{2,}/u.test(i))
+    .filter((i) => !seen.has(i.toLowerCase()) && !!seen.add(i.toLowerCase()));
+}
+
+/** Step 1: Gemini Flash reads the photo. Throws on any failure so the caller falls back. */
+async function readLabelWithFlash(source: File | Blob | string): Promise<string[]> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) throw new Error("Offline.");
+  const data = await labelImageToJpegBase64(source);
+  const res = await withTimeout(
+    getIngredientExtractorModel().generateContent([
+      labelImagePrompt(),
+      { type: "inlineData", inlineData: { data, mimeType: "image/jpeg" } },
+    ]),
+    FLASH_LABEL_TIMEOUT_MS,
+  );
+  const parsed = JSON.parse(cleanJson(res.response.text())) as {
+    ingredientsSectionFound?: boolean;
+    ingredients?: unknown;
+  };
+  if (!Array.isArray(parsed.ingredients)) throw new Error("Unexpected ingredient answer.");
+  return parsed.ingredientsSectionFound === false ? [] : cleanIngredientList(parsed.ingredients);
+}
+
+/** Step 2b: Gemini Nano picks the ingredients out of on-device OCR text. */
+async function extractIngredientsWithNano(rawOcrText: string): Promise<string[] | null> {
+  if ((await getOnDeviceStatus()) !== "available") return null;
+  try {
+    const res = await getPrivacyGateModel().generateContent(
+      `${ingredientExtractionPrompt(rawOcrText)}
+
+Return ONLY the JSON object, nothing else.`,
+    );
+    const parsed = JSON.parse(cleanJson(res.response.text())) as {
+      ingredientsSectionFound?: boolean;
+      ingredients?: unknown;
+    };
+    if (!Array.isArray(parsed.ingredients)) return null;
+    if (parsed.ingredientsSectionFound === false) return [];
+    // Nano is small: keep only items that can be traced back to the label text.
+    return cleanIngredientList(parsed.ingredients).filter((i) => isGroundedIn(i, rawOcrText));
+  } catch (err) {
+    console.warn("Gemini Nano ingredient extraction failed, using the rule-based parser:", err);
+    return null;
+  }
+}
+
+/**
+ * Reads the ingredient list from a label photo. An empty list means no ingredients section
+ * was found; the caller asks the user to retake the photo or type the list.
+ */
+export async function readIngredientsFromLabel(
+  source: File | Blob | string,
+  ocr: (source: File | Blob | string) => Promise<string>,
+): Promise<LabelReadResult> {
+  try {
+    return { ingredients: await readLabelWithFlash(source), readBy: "flash" };
+  } catch (err) {
+    console.warn("Gemini Flash could not read the label, reading it on this device:", err);
+  }
+
+  const text = await ocr(source);
+  if (!text || text.trim().length < 3) return { ingredients: [], readBy: "parser" };
+  const nano = await extractIngredientsWithNano(text);
+  if (nano && nano.length > 0) return { ingredients: nano, readBy: "nano" };
+  return { ingredients: parseIngredientSection(text).ingredients, readBy: "parser" };
+}
+
 // Stage 3A: Deterministic Clinical Medical Extractor (Instant, Reliable, Offline-Ready)
 export function extractMedicalContextDeterministic(
   text: string,

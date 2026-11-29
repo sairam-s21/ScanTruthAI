@@ -28,9 +28,12 @@ react(),
       figmaLinkedPackageSourcemaps(),
     ],
     resolve: {
-      alias: {
-        '@': path.resolve(__dirname, './src'),
-      },
+      alias: [
+        { find: '@', replacement: path.resolve(__dirname, './src') },
+        // Report OCR runs on the plain WASM runtime (served from /ocr/ort/). The default
+        // entry would also emit the 29 MB WebGPU build, which is never loaded.
+        { find: /^onnxruntime-web$/, replacement: 'onnxruntime-web/wasm' },
+      ],
     },
     server: {
       host: process.env.FIGMA_DEV_SERVER_HOST || '0.0.0.0',

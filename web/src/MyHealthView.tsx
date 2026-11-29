@@ -156,7 +156,7 @@ export default function MyHealthView({
   const beginReview = async (rawText: string, sourceLabel: string, isTypedNote: boolean) => {
     if (!rawText.trim()) {
       setStatus(
-        "No readable text was found. Scanned PDFs without a text layer are not supported yet; try a photo instead.",
+        "No readable text was found. Try a clearer photo or scan of the report.",
       );
       return;
     }
@@ -174,7 +174,7 @@ export default function MyHealthView({
   /** Stage 1: read text from the picked PDF or image on-device. */
   const handleFile = async (file: File) => {
     setProcessing(true);
-    setStatus("Reading document on-device...");
+    setStatus("Reading document on-device. Scanned pages can take a little longer the first time...");
     try {
       const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
       let text = "";

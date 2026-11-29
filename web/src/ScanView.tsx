@@ -6,8 +6,9 @@ import { extractTextFromImage } from "./ocrService";
 import {
   analyzeIngredientsWithHybridAI,
   describeAiError,
-  extractIngredientsIntelligently,
   getOnDeviceStatus,
+  readIngredientsFromLabel,
+  type LabelReader,
   type OnDeviceStatus,
 } from "./aiPipelineService";
 import {
@@ -33,7 +34,7 @@ const MODEL_OPTIONS: { id: ModelOption; title: string; detail: string }[] = [
   {
     id: "flash",
     title: "Gemini Flash",
-    detail: "The Gemini cloud model. Only ingredient names and your approved profile are sent.",
+    detail: "The Gemini cloud model. The label photo, ingredient names and your approved profile are sent.",
   },
   {
     id: "nano",
@@ -74,6 +75,7 @@ export default function ScanView({
   const [model, setModel] = useState<ModelOption>("auto");
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrMessage, setOcrMessage] = useState<string | null>(null);
+  const [readBy, setReadBy] = useState<LabelReader | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [onDevice, setOnDevice] = useState<OnDeviceStatus>("unavailable");
@@ -102,10 +104,10 @@ export default function ScanView({
 
   const runOcr = async (source: File | string) => {
     setOcrBusy(true);
-    setOcrMessage("Analyzing label on-device...");
+    setOcrMessage("Reading the label...");
+    setReadBy(null);
     try {
-      const text = await extractTextFromImage(source);
-      const found = await extractIngredientsIntelligently(text);
+      const { ingredients: found, readBy: reader } = await readIngredientsFromLabel(source, extractTextFromImage);
       if (found.length === 0) {
         // Do not guess by turning every line of the label into an "ingredient".
         setOcrMessage(
@@ -113,6 +115,7 @@ export default function ScanView({
         );
       } else {
         setIngredients(() => found);
+        setReadBy(reader);
         setOcrMessage(null);
       }
     } catch (err) {
@@ -272,6 +275,15 @@ export default function ScanView({
               </span>
             ))}
           </div>
+        )}
+        {readBy && ingredients.length > 0 && (
+          <p className="muted read-by">
+            {readBy === "flash"
+              ? "Read by Gemini Flash. Check the list and remove anything wrong."
+              : readBy === "nano"
+                ? "Read on this device (Gemini Nano). Check the list and remove anything wrong."
+                : "Read on this device. Check the list and remove anything wrong."}
+          </p>
         )}
         <label className="field">
           <span>Add an ingredient</span>
