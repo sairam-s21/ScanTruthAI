@@ -18,7 +18,7 @@
 
 # Firebase CLI local files
 .firebase/
-firebase-debug.log
+firebase-debug.log*
 
 # ── Web (Vite / Node / TypeScript) ───────────────────────────────────────
 node_modules/
