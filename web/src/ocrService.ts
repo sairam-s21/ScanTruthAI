@@ -79,16 +79,116 @@ function loadPaddle(): Promise<PaddleService> {
   return paddle;
 }
 
-/** OCR for one report page: PaddleOCR first, Tesseract when it fails or reads nothing. */
-async function ocrReportCanvas(canvas: HTMLCanvasElement): Promise<string> {
+/** On-device OCR for a report page or label photo: PaddleOCR first, Tesseract when it fails or reads nothing. */
+async function ocrCanvasOnDevice(canvas: HTMLCanvasElement): Promise<string> {
   try {
     const service = await loadPaddle();
-    const text = (await service.recognize(canvas)).text.trim();
+    // PaddleOCR crops axis-aligned boxes, so even a 2° tilt garbles long lines.
+    const text = (await service.recognize(deskew(canvas))).text.trim();
     if (/\p{L}{2,}/u.test(text)) return text;
   } catch (err) {
     console.warn("PaddleOCR unavailable, using Tesseract:", err);
   }
   return extractTextFromImage(canvas);
+}
+
+/**
+ * Text angle in degrees (-10..10), found by projection profiles: rows of text line up into
+ * sharp peaks only when the projection angle matches the text angle.
+ */
+export function estimateSkewDegrees(canvas: HTMLCanvasElement): number {
+  const scale = Math.min(1, 600 / Math.max(canvas.width, canvas.height));
+  const w = Math.max(1, Math.round(canvas.width * scale));
+  const h = Math.max(1, Math.round(canvas.height * scale));
+  const small = document.createElement("canvas");
+  small.width = w;
+  small.height = h;
+  const ctx = small.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return 0;
+  ctx.drawImage(canvas, 0, 0, w, h);
+  const data = ctx.getImageData(0, 0, w, h).data;
+
+  // Otsu threshold separates ink from background.
+  const gray = new Uint8Array(w * h);
+  const hist = new Float64Array(256);
+  for (let i = 0; i < gray.length; i++) {
+    const g = (data[i * 4] * 299 + data[i * 4 + 1] * 587 + data[i * 4 + 2] * 114) / 1000;
+    gray[i] = g;
+    hist[gray[i]]++;
+  }
+  let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let sumB = 0;
+  let weightB = 0;
+  let best = 0;
+  let threshold = 128;
+  for (let t = 0; t < 256; t++) {
+    weightB += hist[t];
+    if (!weightB || weightB === gray.length) continue;
+    sumB += t * hist[t];
+    const mB = sumB / weightB;
+    const mF = (sum - sumB) / (gray.length - weightB);
+    const between = weightB * (gray.length - weightB) * (mB - mF) ** 2;
+    if (between > best) {
+      best = between;
+      threshold = t;
+    }
+  }
+  const dark: number[] = [];
+  const light: number[] = [];
+  for (let i = 0; i < gray.length; i++) (gray[i] <= threshold ? dark : light).push(i);
+  // Ink is the smaller group (handles light text on a dark pack too).
+  const ink = dark.length <= light.length ? dark : light;
+  if (ink.length < 200) return 0;
+  const step = Math.max(1, Math.floor(ink.length / 40000));
+
+  const score = (deg: number) => {
+    const rad = (deg * Math.PI) / 180;
+    const sin = Math.sin(rad);
+    const cos = Math.cos(rad);
+    const offset = w + h;
+    const rows = new Float64Array(2 * offset + 1);
+    for (let k = 0; k < ink.length; k += step) {
+      const x = ink[k] % w;
+      const y = (ink[k] - x) / w;
+      rows[Math.round(y * cos - x * sin) + offset]++;
+    }
+    let s = 0;
+    for (const r of rows) s += r * r;
+    return s;
+  };
+  let bestDeg = 0;
+  let bestScore = score(0);
+  for (let deg = -10; deg <= 10; deg += 0.5) {
+    const s = score(deg);
+    if (s > bestScore) {
+      bestScore = s;
+      bestDeg = deg;
+    }
+  }
+  const coarse = bestDeg;
+  for (let deg = coarse - 0.4; deg <= coarse + 0.4; deg += 0.1) {
+    const s = score(deg);
+    if (s > bestScore) {
+      bestScore = s;
+      bestDeg = deg;
+    }
+  }
+  return Math.round(bestDeg * 10) / 10;
+}
+
+/** Returns the canvas rotated level, or the same canvas when it is already straight. */
+function deskew(canvas: HTMLCanvasElement): HTMLCanvasElement {
+  const deg = estimateSkewDegrees(canvas);
+  if (Math.abs(deg) < 0.3) return canvas;
+  const rad = (-deg * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const [out, ctx] = whiteCanvas(canvas.width * cos + canvas.height * sin, canvas.width * sin + canvas.height * cos);
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate(rad);
+  ctx.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+  return out;
 }
 
 function whiteCanvas(width: number, height: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -142,7 +242,7 @@ export async function extractReportPdf(file: File): Promise<ReportExtraction> {
         const viewport = page.getViewport({ scale });
         const [canvas, ctx] = whiteCanvas(viewport.width, viewport.height);
         await page.render({ canvasContext: ctx, viewport, canvas } as unknown as never).promise;
-        text = await ocrReportCanvas(canvas);
+        text = await ocrCanvasOnDevice(canvas);
         ocrPages++;
       }
       page.cleanup();
@@ -157,14 +257,28 @@ export async function extractReportPdf(file: File): Promise<ReportExtraction> {
   return { text: pages.join("\n\n"), pagesRead: pages.length, totalPages: pdf.numPages, skippedPages, ocrPages };
 }
 
-/** Report photo: corrected for camera rotation, scaled, then read on-device. */
-export async function extractReportImage(file: Blob): Promise<ReportExtraction> {
-  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+/** A photo (file or data URL), turned upright using its camera rotation and scaled for OCR. */
+async function photoToCanvas(source: Blob | string): Promise<HTMLCanvasElement> {
+  const blob = typeof source === "string" ? await (await fetch(source)).blob() : source;
+  const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
   const scale = Math.min(1, OCR_MAX_EDGE_PX / Math.max(bitmap.width, bitmap.height));
   const [canvas, ctx] = whiteCanvas(bitmap.width * scale, bitmap.height * scale);
   ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
-  const text = await ocrReportCanvas(canvas);
+  return canvas;
+}
+
+/**
+ * Label photo text, read on this device. Used when Gemini Flash cannot read the label
+ * (offline, slow, over quota): PaddleOCR first, Tesseract as the last resort.
+ */
+export async function extractLabelTextOnDevice(source: Blob | string): Promise<string> {
+  return ocrCanvasOnDevice(await photoToCanvas(source));
+}
+
+/** Report photo: corrected for camera rotation, scaled, then read on-device. */
+export async function extractReportImage(file: Blob): Promise<ReportExtraction> {
+  const text = await ocrCanvasOnDevice(await photoToCanvas(file));
   return { text, pagesRead: text ? 1 : 0, totalPages: 1, skippedPages: text ? [] : [1], ocrPages: 1 };
 }
 

@@ -352,7 +352,7 @@ export async function extractIngredientsIntelligently(rawOcrText: string): Promi
 
 // ── Label reading chain ───────────────────────────────────────────────────
 // 1. Gemini Flash reads the photo directly (one cloud call).
-// 2. If Flash is offline, slow, over quota or blocked: Tesseract reads the text on this
+// 2. If Flash is offline, slow, over quota or blocked: PaddleOCR (Tesseract as last resort) reads the text on this
 //    device, then Gemini Nano (when this browser has it) or the rule-based parser picks out
 //    the ingredients section. Nothing leaves the device on step 2.
 

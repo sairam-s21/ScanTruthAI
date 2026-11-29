@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import type { ExtractedMedicalProfile } from "./firebase";
 import { saveScanResult } from "./firestoreService";
-import { extractTextFromImage } from "./ocrService";
+import { extractLabelTextOnDevice } from "./ocrService";
 import {
   analyzeIngredientsWithHybridAI,
   describeAiError,
@@ -107,7 +107,7 @@ export default function ScanView({
     setOcrMessage("Reading the label...");
     setReadBy(null);
     try {
-      const { ingredients: found, readBy: reader } = await readIngredientsFromLabel(source, extractTextFromImage);
+      const { ingredients: found, readBy: reader } = await readIngredientsFromLabel(source, extractLabelTextOnDevice);
       if (found.length === 0) {
         // Do not guess by turning every line of the label into an "ingredient".
         setOcrMessage(
