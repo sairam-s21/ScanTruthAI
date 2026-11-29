@@ -163,7 +163,7 @@ Requirements: Xcode 27 and an iPhone on iOS 27.2 or later. Apple Foundation Mode
 - **Try:**
   - **Scan:** upload or photograph an ingredient label.
   - **My Health:** upload a medical report (PDF or photo), or type a note such as "I have type 2 diabetes and I'm allergic to peanuts", review the masked text and approve it. Then scan a label again and see the verdict change.
-  - **Offline:** turn the network off and scan a label. It's read on the device, and the result names the model that produced it.
+  - **Offline:** scan one label while online first; this loads the on-device OCR. Then, without reloading the page, turn off the network and scan another label. The ingredient list is read on your device, and the note under it says "Read on this device". Offline analysis needs Gemini Nano in desktop Chrome; on other devices the app says the cloud AI could not be reached.
 - **Android and iOS** are shown in the demo video. Debug builds use App Check debug tokens registered for our own test devices.
 
 ## Built during #BuildHybridAI
