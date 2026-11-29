@@ -57,3 +57,6 @@ iOS/.build/
 *.njsproj
 *.sln
 *.sw?
+
+# TypeScript incremental build cache
+*.tsbuildinfo
