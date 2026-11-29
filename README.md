@@ -2,7 +2,7 @@
 
 **Know what's in it, and what it means for *you*.** ScanTruthAI scans the ingredient label on food, supplements and medicines and tells you whether the product suits your own health: your conditions, allergies and medications. Your medical reports are read and masked on your device before anything is sent to the cloud.
 
-It runs on **Web (Chrome)**, **Android** and **iOS** from one shared Firebase backend, and uses **Firebase AI Logic hybrid inference**: on-device models when the device has one, the cloud when it doesn't.
+It runs on **Web (Chrome)**, **Android** and **iOS** from one shared Firebase backend, and uses **Firebase AI Logic hybrid inference**: each task runs on the on-device or the cloud model depending on what it needs and what the user prefers.
 
 - **Try it:** https://scantruthai.web.app
 - **Demo video:** https://www.youtube.com/watch?v=t1SGNDtFGhU
@@ -21,21 +21,27 @@ Ingredient labels are long, small, full of codes like "INS 322", and they don't 
 3. **Gives a personal verdict.** Each ingredient is checked against your profile. You get a 0–100 safety score, a verdict ("Good match for you", "Use with care", "Avoid"), a per-ingredient breakdown and serving guidance.
 4. **Remembers.** Signed-in users get their profile and scan history synced across all three apps. Guests can use everything for the session without an account.
 
-## Hybrid AI: on-device first, cloud when needed
+## Hybrid AI: each task on the right model
 
-Every platform uses Firebase AI Logic. The on-device model handles private or offline work; Gemini 3.5 Flash-Lite in the cloud (`gemini-3.5-flash-lite`) handles the heavier analysis.
+Every platform uses Firebase AI Logic with an on-device model and Gemini 3.5 Flash-Lite in the cloud (`gemini-3.5-flash-lite`). There is no single "on-device first" or "cloud first" rule: each task is routed by what it needs (privacy or reasoning power) and by the user's choice.
 
-| | On-device model | Cloud model | Used for |
-|---|---|---|---|
-| **Web (Chrome)** | Gemini Nano (Chrome Prompt API) via Firebase AI Logic | Gemini 3.5 Flash-Lite via Firebase AI Logic | Privacy masking, health-item checks, offline ingredient extraction and analysis |
-| **Android** | Gemini Nano via Firebase AI Logic (`firebase-ai-ondevice`) | Gemini 3.5 Flash-Lite via Firebase AI Logic | Privacy masking, offline analysis |
-| **iOS** | Apple Foundation Models via Firebase AI Logic | Gemini 3.5 Flash-Lite via Firebase AI Logic | Privacy masking, offline analysis |
+| | On-device model | Cloud model |
+|---|---|---|
+| **Web (Chrome)** | Gemini Nano (Chrome Prompt API) via Firebase AI Logic | Gemini 3.5 Flash-Lite via Firebase AI Logic |
+| **Android** | Gemini Nano via Firebase AI Logic (`firebase-ai-ondevice`) | Gemini 3.5 Flash-Lite via Firebase AI Logic |
+| **iOS** | Apple Foundation Models via Firebase AI Logic | Gemini 3.5 Flash-Lite via Firebase AI Logic |
 
-How the app decides:
+How each task is routed:
 
-- **Medical reports and health notes:** masking always happens on the device. The on-device model finds free-form names and identifiers, and a rule-based filter always runs too, so masking still works on devices without an on-device model. Nothing is sent until you approve the masked text.
-- **Ingredient analysis:** choose **Auto** (cloud when reachable, otherwise on-device), **Gemini Flash** (cloud) or **On-device**. The result always names the model that produced it.
-- **Fallbacks are explicit.** If the cloud is unreachable, rate-limited or blocked, the app switches to the on-device model and says so. It never silently shows a guessed result.
+| Task | Where it runs |
+|---|---|
+| **Masking personal details** in medical reports and health notes | Always on the device, never the cloud. The on-device model finds free-form names and identifiers where it's available, and a rule-based filter always runs, so masking works on every device. Nothing is sent until you approve the masked text. |
+| **Checking health items you type in** (conditions, allergies, medications) | The on-device model first, so the entry stays private. The cloud model only when no on-device model is available. |
+| **Extracting your health profile** | The cloud model, and only for the masked text you approved. |
+| **Ingredient analysis** | Your choice. **Auto** uses the cloud model for the best analysis and switches to the on-device model if the cloud is unreachable, rate-limited or blocked. **Gemini Flash** and **On-device** run only that model. |
+| **Reading labels (web)** | Gemini 3.5 Flash-Lite reads the photo. Offline, OCR runs in the browser and Gemini Nano (where available) picks out the ingredients. |
+
+Every result names the model that produced it, and any switch to the on-device model is shown to the user. The app never silently shows a guessed result.
 
 ## Text recognition (OCR)
 
