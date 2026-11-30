@@ -8,6 +8,7 @@ import {
   describeAiError,
   getOnDeviceStatus,
   readIngredientsFromLabel,
+  verifyTypedIngredients,
   type LabelReader,
   type OnDeviceStatus,
 } from "./aiPipelineService";
@@ -72,6 +73,8 @@ export default function ScanView({
   const inputRef = useRef<HTMLInputElement>(null);
   const [cameraOn, setCameraOn] = useState(false);
   const [entry, setEntry] = useState("");
+  const [entryBusy, setEntryBusy] = useState(false);
+  const [entryMessage, setEntryMessage] = useState<string | null>(null);
   const [model, setModel] = useState<ModelOption>("auto");
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrMessage, setOcrMessage] = useState<string | null>(null);
@@ -138,14 +141,39 @@ export default function ScanView({
     runOcr(canvas.toDataURL("image/jpeg", 0.9));
   };
 
-  /** Adds what was typed; several ingredients can be separated by commas. */
-  const addTyped = () => {
+  /**
+   * Adds what was typed after checking each entry is a real ingredient; several can be
+   * separated by commas. Rejected entries stay in the box with the reason shown.
+   */
+  const addTyped = async () => {
+    if (entryBusy) return;
     const parts = entry
       .split(/[,\n]/)
       .map((p) => p.trim())
-      .filter(Boolean);
-    setIngredients((prev) => [...prev, ...parts.filter((p, i) => !prev.includes(p) && parts.indexOf(p) === i)]);
-    setEntry("");
+      .filter((p, i, all) => p && all.indexOf(p) === i);
+    if (parts.length === 0) return;
+    setEntryBusy(true);
+    setEntryMessage(null);
+    try {
+      const check = await verifyTypedIngredients(parts);
+      setIngredients((prev) => {
+        const seen = new Set(prev.map((p) => p.toLowerCase()));
+        return [...prev, ...check.accepted.filter((p) => !seen.has(p.toLowerCase()) && !!seen.add(p.toLowerCase()))];
+      });
+      const notes: string[] = [];
+      if (check.rejected.length > 0) {
+        notes.push(
+          `Not added: ${check.rejected.map((r) => `"${r.text}" (${r.reason})`).join(", ")}. Check the spelling and try again.`,
+        );
+      }
+      if (check.unverified.length > 0) {
+        notes.push("Added without an AI check because no AI model is reachable right now. Check the names yourself.");
+      }
+      setEntryMessage(notes.length > 0 ? notes.join(" ") : null);
+      setEntry(check.rejected.map((r) => r.text).join(", "));
+    } finally {
+      setEntryBusy(false);
+    }
   };
 
   const analyze = async () => {
@@ -291,13 +319,15 @@ export default function ScanView({
             ref={inputRef}
             value={entry}
             onChange={(e) => setEntry(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && addTyped()}
+            onKeyDown={(e) => e.key === "Enter" && void addTyped()}
+            disabled={entryBusy}
             placeholder="e.g. sugar, palm oil, salt"
             enterKeyHint="done"
           />
         </label>
-        <OutlinedButton icon="plus" full onClick={addTyped}>
-          Add to list
+        {entryMessage && <p className="muted entry-message">{entryMessage}</p>}
+        <OutlinedButton icon="plus" full disabled={entryBusy || !entry.trim()} onClick={() => void addTyped()}>
+          {entryBusy ? "Checking..." : "Add to list"}
         </OutlinedButton>
       </section>
 

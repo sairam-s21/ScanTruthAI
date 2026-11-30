@@ -47,6 +47,8 @@ struct ScanView: View {
     @State private var selectedModel: AIModelOption = .auto
     @State private var detectedIngredients: [String] = []
     @State private var manualIngredientText: String = ""
+    @State private var isCheckingIngredients: Bool = false
+    @State private var ingredientEntryMessage: String? = nil
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var isProcessingOcr: Bool = false
     @State private var ocrStatusMessage: String? = nil
@@ -343,6 +345,7 @@ struct ScanView: View {
                     .focused($isIngredientFieldFocused)
                     .submitLabel(.done)
                     .onSubmit(addTypedIngredients)
+                    .disabled(isCheckingIngredients)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -354,26 +357,51 @@ struct ScanView: View {
                             lineWidth: isIngredientFieldFocused ? 1.5 : 1)
             )
 
-            OutlinedActionButton(title: "Add to list", systemImage: "plus", fullWidth: true) {
+            if let ingredientEntryMessage {
+                Text(ingredientEntryMessage)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            OutlinedActionButton(
+                title: isCheckingIngredients ? "Checking..." : "Add to list",
+                systemImage: "plus",
+                fullWidth: true
+            ) {
                 addTypedIngredients()
             }
+            .disabled(isCheckingIngredients || manualIngredientText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .opacity(isCheckingIngredients ? 0.6 : 1)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .primaryCard(cornerRadius: 20)
     }
 
-    /// Adds what was typed; several ingredients can be separated by commas.
+    /// Adds what was typed after checking each entry is a real ingredient; several can be
+    /// separated by commas. Rejected entries stay in the field with the reason shown.
     private func addTypedIngredients() {
-        let parts = manualIngredientText
-            .components(separatedBy: CharacterSet(charactersIn: ",\n"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        guard !isCheckingIngredients else { return }
+        let parts = TypedIngredientRules.split(manualIngredientText)
+        guard !parts.isEmpty else { return }
 
-        for part in parts where !detectedIngredients.contains(part) {
-            detectedIngredients.append(part)
+        isCheckingIngredients = true
+        ingredientEntryMessage = nil
+        Task {
+            let check = await HybridAIService.shared.verifyTypedIngredients(parts)
+            for name in check.accepted {
+                let alreadyListed = detectedIngredients.contains { existing in
+                    existing.caseInsensitiveCompare(name) == .orderedSame
+                }
+                if !alreadyListed {
+                    detectedIngredients.append(name)
+                }
+            }
+            ingredientEntryMessage = check.message
+            manualIngredientText = check.rejected.map { entry in entry.text }.joined(separator: ", ")
+            isCheckingIngredients = false
         }
-        manualIngredientText = ""
     }
 
     // MARK: - AI model

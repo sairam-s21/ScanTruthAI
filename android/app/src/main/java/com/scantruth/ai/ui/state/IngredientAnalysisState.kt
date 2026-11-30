@@ -14,6 +14,7 @@ import com.scantruth.ai.HybridAIService
 import com.scantruth.ai.HybridAIService.NanoAvailability
 import com.scantruth.ai.OcrException
 import com.scantruth.ai.domain.IngredientWorkflow
+import com.scantruth.ai.domain.TypedIngredientRules
 import com.scantruth.ai.model.AiMode
 import com.scantruth.ai.model.IngredientAnalysis
 import com.scantruth.ai.model.MedicalProfile
@@ -179,8 +180,11 @@ class IngredientAnalysisState(
      *
      * @return how many new names were added.
      */
-    fun addIngredient(raw: String): Int {
-        val parts = raw.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+    fun addIngredient(raw: String): Int =
+        addNames(raw.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() })
+
+    /** Adds names as given (no splitting), skipping ones already in the list. */
+    private fun addNames(parts: List<String>): Int {
         val existing = ingredients.toMutableList()
         parts.forEach { part -> if (existing.none { it.equals(part, ignoreCase = true) }) existing += part }
         val added = existing.size - ingredients.size
@@ -189,6 +193,37 @@ class IngredientAnalysisState(
             if (step == IngredientStep.Idle) step = IngredientStep.Detected
         }
         return added
+    }
+
+    /** True while typed entries are being checked before they are added. */
+    var isCheckingEntry by mutableStateOf(false)
+        private set
+
+    /** Result of the last typed-entry check (rejected or unverified entries), or null. */
+    var entryMessage by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * Checks typed entries (comma or new-line separated) and adds only real ingredients,
+     * with spelling corrected. [onRemaining] receives the rejected entries, so they can stay
+     * in the text field for the user to fix.
+     */
+    fun addTypedIngredients(raw: String, onRemaining: (String) -> Unit) {
+        if (isCheckingEntry) return
+        val parts = TypedIngredientRules.split(raw)
+        if (parts.isEmpty()) return
+        isCheckingEntry = true
+        entryMessage = null
+        work.launch {
+            try {
+                val check = HybridAIService.verifyTypedIngredients(parts)
+                addNames(check.accepted)
+                entryMessage = TypedIngredientRules.message(check)
+                onRemaining(check.rejected.joinToString(", ") { it.first })
+            } finally {
+                isCheckingEntry = false
+            }
+        }
     }
 
     fun removeIngredient(name: String) {

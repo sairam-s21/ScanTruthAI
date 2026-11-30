@@ -91,6 +91,108 @@ Text: "${text}"`;
   return result;
 }
 
+// ── Typed ingredient verification ─────────────────────────────────────────
+// Typed entries are checked before they join the list: a quick local check for obvious junk,
+// then Gemini Nano on this device, or Gemini 3.5 Flash-Lite when Nano is unavailable.
+
+export interface TypedIngredientCheck {
+  accepted: string[];
+  rejected: { text: string; reason: string }[];
+  /** Entries added without an AI check because no model could be reached. */
+  unverified: string[];
+}
+
+const ADDITIVE_CODE = /^(?:ins|e)\s?-?\d{3,4}[a-z]?(?:\s?\([ivx]+\))?$/i;
+
+/** Returns why `text` is clearly not an ingredient name, or null if it might be one. */
+export function localIngredientProblem(text: string): string | null {
+  const t = text.trim();
+  if (ADDITIVE_CODE.test(t)) return null;
+  if (!/\p{L}{2,}/u.test(t)) return "it has no letters, so it isn't an ingredient name";
+  if (t.length > 60) return "it's too long for one ingredient; separate ingredients with commas";
+  const lower = t.toLowerCase();
+  if (/(.)\1{3,}/u.test(lower)) return "it doesn't look like a real ingredient name";
+  if (/asdf|qwer|zxcv|hjkl|uiop|sdfg|dfgh|fghj|ghjk|jkl;|wert|erty|rtyu|tyui|xcvb|cvbn|vbnm/.test(lower)) {
+    return "it doesn't look like a real ingredient name";
+  }
+  const words = lower.match(/\p{L}+/gu) || [];
+  if (words.some((w) => w.length >= 5 && !/[aeiouy]/.test(w))) return "it doesn't look like a real ingredient name";
+  return null;
+}
+
+function typedIngredientPrompt(items: string[]): string {
+  return `A user typed the entries below into the ingredient list of a food, beverage, supplement or medicine they want analysed.
+For each entry decide whether it is a real ingredient that could appear on such a label. Valid examples: foods and food components (sugar, whey powder, rolled oats), additives and their codes (soy lecithin, INS 322, E330), vitamins and minerals, probiotic strains, and active or inactive medicine ingredients (paracetamol, magnesium stearate). Misspellings of real ingredients are fine; correct them.
+Reject gibberish, random words, sentences, whole product or brand names (for example "Coca-Cola" or "Maggi noodles"), and anything that is not an ingredient.
+
+Return ONLY valid JSON: {"results": [{"isValid": boolean, "normalizedName": string, "reason": string}, ...]}
+with exactly one result per entry, in the same order.
+"normalizedName": the correctly spelled ingredient name in sentence case, keeping codes as written (e.g. "INS 322"). Empty if invalid.
+"reason": a short reason when invalid, written to the user (e.g. "not a recognizable ingredient"). Empty if valid.
+
+Entries:
+${items.map((item, i) => `${i + 1}. ${JSON.stringify(item)}`).join("\n")}`;
+}
+
+function parseTypedIngredientResults(raw: string, count: number): HealthItemValidation[] | null {
+  try {
+    const parsed = JSON.parse(cleanJson(raw)) as { results?: HealthItemValidation[] };
+    const results = parsed?.results;
+    if (!Array.isArray(results) || results.length !== count) return null;
+    return results.every((r) => typeof r?.isValid === "boolean") ? results : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Checks typed ingredient entries before they are added to the scan list. */
+export async function verifyTypedIngredients(entries: string[]): Promise<TypedIngredientCheck> {
+  const check: TypedIngredientCheck = { accepted: [], rejected: [], unverified: [] };
+  const candidates: string[] = [];
+  for (const entry of entries) {
+    const problem = localIngredientProblem(entry);
+    if (problem) check.rejected.push({ text: entry, reason: problem });
+    else candidates.push(entry);
+  }
+  if (candidates.length === 0) return check;
+
+  const prompt = typedIngredientPrompt(candidates);
+  let results: HealthItemValidation[] | null = null;
+  if ((await getOnDeviceStatus()) === "available") {
+    try {
+      results = parseTypedIngredientResults(
+        (await getPrivacyGateModel().generateContent(prompt)).response.text(),
+        candidates.length,
+      );
+    } catch {
+      // Fall through to the cloud model.
+    }
+  }
+  if (!results) {
+    try {
+      results = parseTypedIngredientResults(
+        (await getIngredientClassifierModel().generateContent(prompt)).response.text(),
+        candidates.length,
+      );
+    } catch (err) {
+      console.warn("Ingredient check unavailable:", err);
+    }
+  }
+
+  if (!results) {
+    // No model reachable (offline without Gemini Nano): keep the app usable, but say so.
+    check.accepted.push(...candidates);
+    check.unverified.push(...candidates);
+    return check;
+  }
+  results.forEach((r, i) => {
+    const name = (r.normalizedName || "").replace(/\s+/g, " ").trim();
+    if (r.isValid && name && !localIngredientProblem(name)) check.accepted.push(name);
+    else check.rejected.push({ text: candidates[i], reason: r.reason?.trim() || "not a recognizable ingredient" });
+  });
+  return check;
+}
+
 export interface EnhancedPrivacyGateResult extends PrivacyGateResult {
   usedFallback: boolean;
   notice?: string;

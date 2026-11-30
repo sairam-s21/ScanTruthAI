@@ -566,9 +566,9 @@ private fun DetectedIngredientsCard(
 ) {
     var input by remember { mutableStateOf("") }
     val ingredients = state.ingredients
+    val checking = state.isCheckingEntry
     val addTyped = {
-        state.addIngredient(input)
-        input = ""
+        state.addTypedIngredients(input) { remaining -> input = remaining }
     }
 
     AppCard {
@@ -624,12 +624,22 @@ private fun DetectedIngredientsCard(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { addTyped() }),
+                enabled = !checking,
                 shape = RoundedCornerShape(14.dp),
                 textStyle = MaterialTheme.typography.bodyMedium
             )
 
+            state.entryMessage?.let { message ->
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             OutlinedButton(
                 onClick = addTyped,
+                enabled = !checking && input.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(46.dp),
@@ -643,7 +653,7 @@ private fun DetectedIngredientsCard(
                     modifier = Modifier.size(15.dp)
                 )
                 Text(
-                    text = "Add to list",
+                    text = if (checking) "Checking..." else "Add to list",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(start = 6.dp)

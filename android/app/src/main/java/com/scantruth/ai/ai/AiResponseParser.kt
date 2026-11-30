@@ -99,6 +99,11 @@ internal data class HealthItemValidationDto(
     val reason: String? = null
 )
 
+@Serializable
+internal data class TypedIngredientResultsDto(
+    val results: List<HealthItemValidationDto> = emptyList()
+)
+
 // ---------------------------------------------------------------- parser
 
 /**
@@ -274,6 +279,27 @@ object AiResponseParser {
     }
 
     /** Null when the answer is not a usable `{ "isValid": … }` object. */
+    /**
+     * Batched check of typed ingredients: exactly one result per entry, in order, each with a
+     * definite isValid. Anything else is null so the caller can try another model.
+     */
+    fun parseTypedIngredientResults(raw: String, count: Int): List<HealthItemValidation>? {
+        val body = extractJsonObject(raw) ?: return null
+        return try {
+            val dto = json.decodeFromString(TypedIngredientResultsDto.serializer(), body)
+            if (dto.results.size != count) return null
+            dto.results.map { r ->
+                HealthItemValidation(
+                    isValid = r.isValid ?: return null,
+                    normalizedName = r.normalizedName?.trim()?.replace(Regex("\\s+"), " ")?.takeIf { it.isNotEmpty() },
+                    reason = r.reason?.trim()?.takeIf { it.isNotEmpty() }
+                )
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     fun parseHealthItemValidation(raw: String): HealthItemValidation? {
         val body = extractJsonObject(raw) ?: return null
         return try {

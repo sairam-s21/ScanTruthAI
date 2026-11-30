@@ -666,3 +666,182 @@ final class HybridAIService {
         }
     }
 }
+
+// MARK: - Typed ingredient verification
+
+/// Outcome of checking hand-typed ingredient entries before they join the scan list.
+struct TypedIngredientCheck {
+    var accepted: [String] = []
+    /// Each entry as typed, with the reason it was not added.
+    var rejected: [(text: String, reason: String)] = []
+    /// Entries added without an AI check because no model could be reached.
+    var unverified: [String] = []
+
+    /// User-facing note for the Scan screen, or nil when everything was added.
+    var message: String? {
+        var notes: [String] = []
+        if !rejected.isEmpty {
+            let list = rejected.map { entry in "\"\(entry.text)\" (\(entry.reason))" }
+            notes.append("Not added: " + list.joined(separator: ", ") + ". Check the spelling and try again.")
+        }
+        if !unverified.isEmpty {
+            notes.append("Added without an AI check because no AI model is reachable right now. Check the names yourself.")
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: " ")
+    }
+}
+
+/// Rules for typed ingredient entries, the same as on the website and Android: obvious junk is
+/// rejected here without a model call; everything else goes to the AI check.
+enum TypedIngredientRules {
+
+    private static let notReal = "it doesn't look like a real ingredient name"
+    private static let keyboardRuns = [
+        "asdf", "qwer", "zxcv", "hjkl", "uiop", "sdfg", "dfgh", "fghj", "ghjk", "wert",
+        "erty", "rtyu", "tyui", "xcvb", "cvbn", "vbnm"
+    ]
+
+    /// Splits typed text on commas and new lines, trimmed, without duplicates.
+    static func split(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        var parts: [String] = []
+        for piece in raw.components(separatedBy: CharacterSet(charactersIn: ",\n")) {
+            let part = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !part.isEmpty && seen.insert(part).inserted {
+                parts.append(part)
+            }
+        }
+        return parts
+    }
+
+    /// Why `text` is clearly not an ingredient name, or nil if it might be one.
+    static func localProblem(_ text: String) -> String? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let additiveCode = #"^(?:ins|e)\s?-?\d{3,4}[a-z]?(?:\s?\([ivx]+\))?$"#
+        if t.range(of: additiveCode, options: [.regularExpression, .caseInsensitive]) != nil {
+            return nil
+        }
+        if t.range(of: #"\p{L}{2,}"#, options: .regularExpression) == nil {
+            return "it has no letters, so it isn't an ingredient name"
+        }
+        if t.count > 60 {
+            return "it's too long for one ingredient; separate ingredients with commas"
+        }
+        let lower = t.lowercased()
+        if lower.range(of: #"(.)\1{3,}"#, options: .regularExpression) != nil {
+            return notReal
+        }
+        for run in keyboardRuns where lower.contains(run) {
+            return notReal
+        }
+        let words = lower.components(separatedBy: CharacterSet.letters.inverted)
+        for word in words where word.count >= 5 {
+            let hasVowel = word.contains { character in "aeiouy".contains(character) }
+            if !hasVowel {
+                return notReal
+            }
+        }
+        return nil
+    }
+
+    static func prompt(_ items: [String]) -> String {
+        var entries = ""
+        for (index, item) in items.enumerated() {
+            let escaped = item
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            entries += "\(index + 1). \"\(escaped)\"\n"
+        }
+        return """
+        A user typed the entries below into the ingredient list of a food, beverage, supplement or medicine they want analysed.
+        For each entry decide whether it is a real ingredient that could appear on such a label. Valid examples: foods and food components (sugar, whey powder, rolled oats), additives and their codes (soy lecithin, INS 322, E330), vitamins and minerals, probiotic strains, and active or inactive medicine ingredients (paracetamol, magnesium stearate). Misspellings of real ingredients are fine; correct them.
+        Reject gibberish, random words, sentences, whole product or brand names (for example "Coca-Cola" or "Maggi noodles"), and anything that is not an ingredient.
+
+        Return ONLY valid JSON: {"results": [{"isValid": boolean, "normalizedName": string, "reason": string}, ...]}
+        with exactly one result per entry, in the same order.
+        "normalizedName": the correctly spelled ingredient name in sentence case, keeping codes as written (e.g. "INS 322"). Empty if invalid.
+        "reason": a short reason when invalid, written to the user (e.g. "not a recognizable ingredient"). Empty if valid.
+
+        Entries:
+        \(entries)
+        """
+    }
+}
+
+extension HybridAIService {
+
+    private struct TypedIngredientResults: Decodable {
+        var results: [HealthItemValidation]
+    }
+
+    /// Checks typed ingredient entries before they join the scan list: a local check for
+    /// obvious junk, then Apple Foundation Models on the device, or Gemini through Firebase AI
+    /// Logic when the on-device model is unavailable or fails. If no model can be reached,
+    /// entries that passed the local check are accepted and marked unverified.
+    func verifyTypedIngredients(_ entries: [String]) async -> TypedIngredientCheck {
+        var check = TypedIngredientCheck()
+        var candidates: [String] = []
+        for entry in entries {
+            if let problem = TypedIngredientRules.localProblem(entry) {
+                check.rejected.append((text: entry, reason: problem))
+            } else {
+                candidates.append(entry)
+            }
+        }
+        if candidates.isEmpty {
+            return check
+        }
+
+        let prompt = TypedIngredientRules.prompt(candidates)
+        var results: [HealthItemValidation]? = nil
+
+        if SystemLanguageModel.default.isAvailable {
+            let session = LanguageModelSession(
+                model: SystemLanguageModel(guardrails: .permissiveContentTransformations)
+            )
+            if let content = try? await session.respond(to: prompt).content {
+                results = decodeTypedIngredientResults(content, count: candidates.count)
+            }
+        }
+
+        if results == nil && FirebaseApp.app() != nil {
+            let session = LanguageModelSession(model: ai.geminiLanguageModel(name: geminiModelName))
+            if let content = try? await session.respond(to: prompt).content {
+                results = decodeTypedIngredientResults(content, count: candidates.count)
+            }
+        }
+
+        guard let results else {
+            check.accepted = candidates
+            check.unverified = candidates
+            return check
+        }
+
+        for (index, result) in results.enumerated() {
+            let name = (result.normalizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if result.isValid && !name.isEmpty && TypedIngredientRules.localProblem(name) == nil {
+                check.accepted.append(name)
+            } else {
+                let reason = (result.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                check.rejected.append((
+                    text: candidates[index],
+                    reason: reason.isEmpty ? "not a recognizable ingredient" : reason
+                ))
+            }
+        }
+        return check
+    }
+
+    /// Exactly one result per entry, in order; anything else is nil so another model can be tried.
+    private func decodeTypedIngredientResults(_ raw: String, count: Int) -> [HealthItemValidation]? {
+        var body = cleanJson(raw)
+        if let start = body.firstIndex(of: "{"), let end = body.lastIndex(of: "}"), start < end {
+            body = String(body[start...end])
+        }
+        guard let decoded = try? JSONDecoder().decode(TypedIngredientResults.self, from: Data(body.utf8)),
+              decoded.results.count == count else {
+            return nil
+        }
+        return decoded.results
+    }
+}

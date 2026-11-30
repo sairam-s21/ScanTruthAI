@@ -13,6 +13,8 @@ import com.scantruth.ai.ai.AiResponseParser
 import com.scantruth.ai.ai.InferenceAttempt
 import com.scantruth.ai.ai.IngredientModePlanner
 import com.scantruth.ai.ai.ParseResult
+import com.scantruth.ai.domain.TypedIngredientCheck
+import com.scantruth.ai.domain.TypedIngredientRules
 import com.scantruth.ai.model.AiEngine
 import com.scantruth.ai.model.AiMode
 import com.scantruth.ai.model.FallbackNotices
@@ -663,6 +665,63 @@ ${"\"\"\""}
     }
 
     // ------------------------------------------------------- health item validation
+
+    /**
+     * Checks typed ingredient entries before they join the scan list: a local check for
+     * obvious junk, then Gemini Nano on the device, or the cloud model when Nano is
+     * unavailable or fails. If no model can be reached, entries that passed the local check
+     * are accepted and marked unverified, so typing still works offline.
+     */
+    suspend fun verifyTypedIngredients(entries: List<String>): TypedIngredientCheck {
+        val rejected = mutableListOf<Pair<String, String>>()
+        val candidates = mutableListOf<String>()
+        entries.forEach { entry ->
+            val problem = TypedIngredientRules.localProblem(entry)
+            if (problem != null) rejected += entry to problem else candidates += entry
+        }
+        if (candidates.isEmpty()) return TypedIngredientCheck(emptyList(), rejected)
+
+        val prompt = TypedIngredientRules.prompt(candidates)
+        var results: List<HealthItemValidation>? = null
+        if (nanoAvailability() is NanoAvailability.Available) {
+            results = try {
+                AiResponseParser.parseTypedIngredientResults(
+                    nanoModel.generateContent(prompt).text.orEmpty(),
+                    candidates.size
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+        if (results == null) {
+            results = try {
+                AiResponseParser.parseTypedIngredientResults(
+                    generate({ validationModel }, prompt, AiEngine.CLOUD),
+                    candidates.size
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+        if (results == null) {
+            return TypedIngredientCheck(candidates, rejected, unverified = candidates)
+        }
+
+        val accepted = mutableListOf<String>()
+        results.forEachIndexed { i, r ->
+            val name = r.normalizedName
+            if (r.isValid && name != null && TypedIngredientRules.localProblem(name) == null) {
+                accepted += name
+            } else {
+                rejected += candidates[i] to (r.reason ?: "not a recognizable ingredient")
+            }
+        }
+        return TypedIngredientCheck(accepted, rejected)
+    }
 
     /**
      * Checks that text typed into an "Add …" dialog really is a `singular` item, e.g. rejects
